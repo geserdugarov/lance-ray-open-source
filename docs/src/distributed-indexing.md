@@ -22,7 +22,7 @@ The `create_scalar_index` function allows you to create scalar indices for Lance
 
 ```python
 def create_scalar_index(
-    uri: Optional[str] = None,
+    uri: Optional[Union[str, "lance.LanceDataset"]] = None,
     *,
     column: str,
     index_type: Union[
@@ -59,7 +59,7 @@ def create_scalar_index(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `uri` | `str`, optional | The URI of the Lance dataset. Either `uri` OR (`namespace_impl` + `table_id`) must be provided. |
+| `uri` | `str` or `lance.LanceDataset`, optional | Pass a URI, an open dataset, or a namespace/table identity. A dataset handle on a named branch supplies its branch URI to the workers and publisher. |
 | `column` | `str` | Column name to index |
 | `index_type` | `str` or `IndexConfig` | Index type, can be `"INVERTED"`, `"FTS"`, `"BTREE"`, `"BITMAP"`, `"LABEL_LIST"`, `"NGRAM"`, `"ZONEMAP"`, `"BLOOMFILTER"`, `"RTREE"`, or `IndexConfig` object |
 | `table_id` | `list[str]`, optional | The table identifier as a list of strings. |
@@ -67,8 +67,8 @@ def create_scalar_index(
 | `replace` | `bool`, optional | Whether to replace existing index with the same name, default is `True` |
 | `train` | `bool`, optional | Whether to train the index, default is `True` |
 | `fragment_ids` | `list[int]`, optional | Optional list of fragment IDs to build index on |
-| `index_uuid` | `str`, optional | Optional fragment UUID for distributed indexing |
-| `num_workers` | `int`, optional | Maximum number of Ray Pool workers to use, default is 4 |
+| `index_uuid` | `str`, optional | Retained for compatibility. Lance assigns the physical UUIDs in the segment workflow. |
+| `num_workers` | `int`, optional | Maximum number of concurrent Ray build actors, default 4 |
 | `num_segments` | `int`, optional | Number of fragment batches / index segments to create. Defaults to `num_workers` for backwards compatibility |
 | `storage_options` | `Dict[str, str]`, optional | Storage options for the dataset |
 | `block_size` | `int`, optional | Block size in bytes to use when loading the dataset |
@@ -138,7 +138,7 @@ def create_index(
 | `index_type` | `str` | Vector index type (e.g., `"IVF_PQ"`, `"IVF_RQ"`, `"IVF_SQ"`, `"IVF_FLAT"`) |
 | `name` | `str`, optional | Index name, auto-generated if not provided |
 | `replace` | `bool`, optional | Whether to replace existing index, default is `True` |
-| `num_workers` | `int`, optional | Maximum number of Ray Pool workers to use, default is 4 |
+| `num_workers` | `int`, optional | Maximum number of concurrent Ray build actors, default 4 |
 | `num_segments` | `int`, optional | Number of fragment batches / index segments to create. Defaults to `num_workers` for backwards compatibility |
 | `storage_options` | `Dict[str, str]`, optional | Storage options for the dataset. These are merged with the storage options returned by the namespace (if any). |
 | `block_size` | `int`, optional | Block size in bytes to use when loading the dataset |
@@ -153,14 +153,14 @@ def create_index(
 | `num_partitions` | `int`, optional | Number of IVF partitions |
 | `num_sub_vectors` | `int`, optional | Number of PQ sub-vectors |
 | `sample_rate` | `int`, optional | Number of rows sampled per IVF partition and PQ centroid, default is 256 |
-| `ivf_centroids` | `pyarrow.Array`, optional | Pre-computed IVF centroids (advanced) |
-| `pq_codebook` | `pyarrow.Array`, optional | Pre-computed PQ codebook for PQ-based indices (advanced) |
-| `rabitq_model` | `str`, optional | Pre-built RaBitQ model for IVF_RQ. If omitted for IVF_RQ, Lance-Ray builds one shared model on the driver |
-| `num_bits` | `int`, optional | RaBitQ bits per vector dimension for IVF_RQ, default is 1. Passed through to Lance for validation |
+| `ivf_centroids` | `pyarrow.Array`, optional | The distributed entry point currently trains fresh IVF centroids even when this argument is supplied. |
+| `pq_codebook` | `pyarrow.Array`, optional | PQ families currently train a shared codebook even when this argument is supplied. |
+| `rabitq_model` | `str`, optional | Pre-built rotation model for IVF_RQ. Phase 1 builds one shared model when omitted. |
+| `num_bits` | `int`, optional | Bit width for PQ codes (default 8) or RaBitQ bits per vector dimension (default 1). |
 | `**kwargs` | `Any` | Additional arguments to pass through to Lance index creation |
 
-For `IVF_RQ`, Lance-Ray builds one shared RaBitQ rotation model on the driver
-when `rabitq_model` is not provided, then passes that same model to every
+For `IVF_RQ`, Lance-Ray builds one shared RaBitQ rotation model during training
+when `rabitq_model` is omitted, then passes that same model to every
 fragment worker. To pin or reuse a model yourself, pass the JSON string returned
 by `lance.lance.indices.build_rq_model(...)` as `rabitq_model`.
 
@@ -251,7 +251,7 @@ def vector_search(
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `uri` | `str` or `lance.LanceDataset`, optional | Lance dataset object, or its URI. Either `uri` OR (`namespace_impl` + `table_id`) must be provided when using URI mode. If a `LanceDataset` object is provided, namespace parameters are ignored and workers reopen the same dataset URI/version. |
-| `nearest` | `dict[str, Any]` | Lance vector search options. Must include `column`, `q`, and `k`. Other Lance nearest options such as `minimum_nprobes`, `maximum_nprobes`, `refine_factor`, and distance range are forwarded to every worker. Lance-Ray raises worker-side `k` to at least `k * oversample_factor` before global merge. |
+| `nearest` | `dict[str, Any]` | Include `column`, `q` and `k`. Indexed scanners receive the nearest options, including probe and refinement settings. Flat workers scan their assigned fragments and compute distances locally using the query vector and metric. |
 | `index_name` | `str`, optional | Vector index name to use. If provided and not found, `vector_search()` raises `ValueError` instead of silently falling back. If omitted, Lance-Ray uses the first vector index covering `nearest["column"]`; if none exists, the search uses flat fallback plans unless `fast_search=True`. |
 | `columns` | `list[str]` or `dict[str, str]`, optional | Projection passed to the Lance scanner. When a list is provided and `_distance` is missing, Lance-Ray appends `_distance` automatically because the driver needs it for global top-k merge. |
 | `filter` | `Any`, optional | Filter passed unchanged to every worker scanner. |
@@ -262,7 +262,7 @@ def vector_search(
 | `table_id` | `list[str]`, optional | Table identifier used with namespace parameters. Must be provided together with `namespace_impl` in namespace mode. |
 | `num_workers` | `int`, optional | Maximum number of Ray Pool workers to use. Lance-Ray may create fewer worker tasks when there are fewer search plans. |
 | `ray_remote_args` | `Dict[str, Any]`, optional | Ray task options for Pool workers, such as `num_cpus` or custom resources. |
-| `oversample_factor` | `float`, optional | Multiplier for local worker candidates. Each worker returns at least `nearest["k"] * oversample_factor` rows before driver-side merge. Must be greater than or equal to 1. |
+| `oversample_factor` | `float`, optional | Each task returns up to `ceil(k * oversample_factor)` candidates for the global merge. The factor must be at least 1. |
 | `include_unindexed` | `bool`, optional | Include fragments not covered by vector index segments using separate flat-search fallback plans. Fallback plans use regular fragment scans and compute vector distance in Lance-Ray. Ignored when `fast_search=True`. |
 | `fast_search` | `bool`, optional | Search only indexed data. When enabled, Lance-Ray does not schedule flat-search fallback plans for fragments not covered by vector index segments. |
 | `analyze_plan` | `bool`, optional | If `True`, execute `LanceScanner.analyze_plan()` for each planned shard and return runtime metrics as a string. This skips Lance-Ray's fallback distance computation and global top-k merge, but still executes the underlying scanners. |
@@ -406,7 +406,7 @@ results = lr.vector_search(
     fast_search=False,
 )
 
-# Inspect the per-shard Lance scanner plans instead of executing the search.
+# Execute the worker scanners and inspect their runtime analysis.
 plan = lr.vector_search(
     uri="path/to/dataset.lance",
     nearest={"column": "vector", "q": query_vector, "k": 10},
@@ -462,13 +462,16 @@ finally:
     lr.clear_global_pool(close=True)
 ```
 
-`init_global_pool()` is idempotent while a global Pool exists: later calls return the existing Pool instead of replacing it.  If a global Pool exists, `vector_search()` reuses it and does not close it after the operation.  In that case, the Pool's original `processes` and `ray_remote_args` control the workers; per-call `num_workers` and `ray_remote_args` are only used when Lance-Ray has to create a local Pool for that call.  Lance-Ray logs a warning when it can determine that the requested worker count differs from the configured global Pool size.
+While a global Pool exists, `init_global_pool()` returns it. Its original
+`processes` and `ray_remote_args` control its workers. The per-call
+`num_workers` still controls how many search plans Lance-Ray creates.
 
 Call `clear_global_pool(close=True)` when the driver is done with the shared Pool.  If you manage the Pool lifecycle yourself, use `set_global_pool(pool)` to register it and `clear_global_pool(close=False)` to clear Lance-Ray's reference without closing the Pool.
 
 The global Pool registry is protected for basic set/get/clear operations, but the intended usage is still a single driver process that reuses the Pool serially across operations.  Avoid concurrently mutating the global Pool while other threads are running Lance-Ray operations.
 
-The current global Pool integration is limited to `vector_search()`.  The same pattern can be applied to I/O, index building, and compaction in follow-up changes.
+Both `vector_search()` and predicate `delete()` can reuse this pool. Index
+builds create their own actors to dispatch and track fragment batches.
 
 ### Index Replacement Control
 
@@ -518,7 +521,6 @@ except ValueError as e:
 
 ### Important Notes
 
-- **Index Type Support**: For distributed indexing, currently only `"INVERTED"`/`"FTS"`/`"BTREE"`/`"BITMAP"`/`"ZONEMAP"` index types are supported, even though the function signature accepts other index types.
 - **Default Behavior**: The `replace` parameter defaults to `True`, meaning existing indices with the same name will be replaced without warning. Set `replace=False` to prevent accidental overwrites.
-- **Fragment Selection**: Use `fragment_ids` parameter to build indices on specific fragments only. This is useful for incremental index building or testing.
+- `create_scalar_index` accepts a `fragment_ids` selection. `create_index` plans a vector build over all fragments on its initial dataset handle.
 - **Error Handling**: When `replace=False` and an index with the same name exists, a `ValueError` or `RuntimeError` will be raised depending on the execution context.
