@@ -9,6 +9,9 @@ These notes describe Lance-Ray 0.5.0 at `2fd48cf`, with pylance 15.0.0 and
 Ray 2.58.0 from the lockfile. The Lance core comparison uses `0be7b72ad`
 (16.0.0-beta.14). [Lance-Ray source](https://github.com/lance-format/lance-ray/tree/2fd48cfd3edbbb4ebb43db2cec9fdce87f2bb2f7) · [Dependency versions](04-versions-and-compatibility.md) · [Lance core scanner](https://github.com/lance-format/lance/tree/0be7b72ad752432249a87435eb88509fc9c62a99/rust/lance/src/dataset/scanner)
 
+The proposed Ray integrations cover size-bounded scan splits, recoverable
+index publication and row-level search fallback. [Distributed mode plan](../distributed-mode.md)
+
 ## Scans and indices
 
 | Public API | Unit of work | Snapshot and result |

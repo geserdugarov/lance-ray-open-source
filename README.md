@@ -9,4 +9,5 @@ A Python library that provides seamless integration between
 
 - [User Guide and API Documentation](https://lance.org/integrations/ray/)
 - [Contributing Guide and Dev Setup](./CONTRIBUTING.md)
-- [Architecture and Distributed Workflows](./plans/docs/00-overview.md)
+- [Distributed Scan and Index Architecture](./plans/docs/00-overview.md)
+- [Distributed Mode Development Plan](./plans/distributed-mode.md)
