@@ -69,8 +69,11 @@ manifest travels with the numeric version to speed up worker opens.
 Arbitrary `dataset_options` are not forwarded wholesale to workers. Worker
 reconstruction explicitly forwards the captured fields listed above; for
 example, do not assume a driver `block_size` setting automatically controls
-every worker open. An empty `fragment_ids` list is treated like no selection
-in this source; it is not an empty-read request.
+every worker open. `LanceDatasource` treats an empty `fragment_ids` list like
+no selection, so it reads all fragments. `read_lance` warns its caller with a
+`FutureWarning` for that input: a future release will treat `[]` as an empty
+selection with zero rows. Omitting `fragment_ids` or passing `None` reads all
+fragments across versions.
 
 `_read_fragments` streams each scanner batch as an Arrow table. The fast path
 does not collect the full dataset. `estimate_inmemory_data_size` sums known
