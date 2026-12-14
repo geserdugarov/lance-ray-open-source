@@ -3,10 +3,11 @@
 ## `read_lance`
 
 `lance_ray.read_lance` returns a Ray Dataset. Each read task opens the
-planned Lance version, scans its assigned fragments with the requested
-columns and filter, and yields Arrow batches. This query reads the `id` and
-`score` columns at a specific version and returns the ten highest-scoring
-events with a score of at least 0.9.
+planned Lance version, scans its assigned fragments, or with `split_options`
+its planned row ranges, with the requested columns and filter, and yields
+Arrow batches. This query reads the `id` and `score` columns at a specific
+version and returns the ten highest-scoring events with a score of at least
+0.9.
 
 ```python
 from pathlib import Path
@@ -62,8 +63,7 @@ into one ranked result. [Distributed vector search](distributed-indexing.md#dist
 By default, the datasource groups whole fragments into at most as many read
 tasks as Ray's requested parallelism, without looking at their row counts. With
 fewer fragments than that, it plans fewer tasks, and one large fragment is
-always one read task. Set
-`split_options` to let Lance size the tasks instead:
+always one read task. Set `split_options` to let Lance size the tasks instead:
 
 ```python
 events = lr.read_lance(
