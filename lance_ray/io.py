@@ -67,6 +67,7 @@ def read_lance(
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     with_metadata: bool = False,
+    split_options: Optional[dict[str, Any]] = None,
 ) -> Dataset:
     """
     Create a :class:`~ray.data.Dataset` from a
@@ -87,6 +88,14 @@ def read_lance(
         ...     namespace_properties={"root": "/path/to/tables"},
         ...     table_id=["my_table"],
         ...     columns=["image", "label"],
+        ... )
+
+        Sizing read tasks by physical rows:
+        >>> ds = lr.read_lance( # doctest: +SKIP
+        ...     uri="./db_name.lance",
+        ...     columns=["id", "score"],
+        ...     filter="score >= 0.9",
+        ...     split_options={"max_rows": 1_000_000},
         ... )
 
     Args:
@@ -112,9 +121,10 @@ def read_lance(
             information, see `Lance API doc <https://lancedb.github.io/lance-python-doc/all-modules.html#lance.LanceDataset>`_.
         fragment_ids: The fragment IDs to read. A nonempty list reads only the
             fragments with the given IDs, and an ID that matches no fragment
-            selects nothing. Omit this argument or pass ``None`` to read all
-            fragments; that behavior is the same in current and future releases.
-            An empty list ``[]`` currently also reads all fragments and emits a
+            selects nothing. Omit this argument or pass ``None`` to add no
+            fragment restriction; that behavior is the same in current and
+            future releases. An empty list ``[]`` currently selects the same
+            rows as ``None``, with or without ``split_options``, and emits a
             :class:`FutureWarning`, because a future release will treat it as an
             empty selection that returns zero rows.
         namespace_impl: The namespace implementation type (e.g., "rest", "dir").
@@ -134,6 +144,23 @@ def read_lance(
             output. ``_rowaddr`` is a ``UInt64`` encoding ``(fragment_id << 32) |
             row_offset``. ``_fragid`` is the fragment ID derived from ``_rowaddr``.
             These columns are needed for :func:`add_columns_from`. Default is False.
+        split_options: Size read tasks with ``LanceScanner.plan_splits``, which
+            gets these keyword arguments. ``{"max_rows": n}`` caps the physical
+            rows of a task, deleted and filtered-out rows included.
+            ``{"max_bytes": n}`` caps its share, prorated by physical rows, of
+            the sizes of the base data files holding a projected or filtered
+            column; overlay and deletion files are not counted. A task holds at
+            least one row, so a one-row task can exceed it. Both can be set,
+            and ``{}`` plans one task per fragment the filter cannot rule out.
+            Lance packs small fragments into one task and cuts a large one into
+            several.
+            The requested parallelism is not used, and a task's row count is
+            unknown until it runs. Lance's refusal, for example of a ``limit``,
+            ``offset``, ordering or vector query in ``scanner_options``, is
+            raised. A pylance without ``plan_splits`` (before 16.0.0b15) raises
+            ``NotImplementedError``. By default (None), the datasource groups
+            whole fragments into at most the requested parallelism of read
+            tasks, and into fewer when there are fewer fragments.
 
     Returns:
         A :class:`~ray.data.Dataset` producing records read from the Lance dataset.
@@ -166,6 +193,7 @@ def read_lance(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         with_metadata=with_metadata,
+        split_options=split_options,
     )
 
     return cast(
