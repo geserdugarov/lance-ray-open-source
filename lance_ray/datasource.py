@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -52,10 +52,28 @@ class LanceDatasource(Datasource):
         namespace_impl: Optional[str] = None,
         namespace_properties: Optional[dict[str, str]] = None,
         with_metadata: bool = False,
+        split_options: Optional[dict[str, Any]] = None,
     ):
         _check_import(self, module="lance", package="pylance")
 
+        if split_options is not None:
+            import lance
+
+            if not hasattr(lance.LanceScanner, "plan_splits"):
+                raise NotImplementedError(
+                    "split_options requires LanceScanner.plan_splits, which "
+                    f"pylance {lance.__version__} does not provide"
+                )
+        self._split_options = None if split_options is None else dict(split_options)
+
         self._dataset_options = dict(dataset_options or {})
+        defaults = self._dataset_options.get("default_scan_options")
+        if split_options is not None and defaults:
+            # Materialize iterators once, so the planning open and the split
+            # workers get the same values and the read tasks can be pickled.
+            self._dataset_options["default_scan_options"] = _materialize_iterators(
+                defaults
+            )
         dataset_base_store_params = self._dataset_options.pop("base_store_params", None)
         if (
             base_store_params is not None
@@ -76,6 +94,10 @@ class LanceDatasource(Datasource):
             self._scanner_options["columns"] = columns
         if filter is not None:
             self._scanner_options["filter"] = filter
+        if split_options is not None:
+            # As for the default scan options: the planner must not use up
+            # iterators that the split workers need.
+            self._scanner_options = _materialize_iterators(self._scanner_options)
 
         self._uri = uri
         self._table_id = table_id
@@ -157,7 +179,8 @@ class LanceDatasource(Datasource):
     def get_read_tasks(
         self, parallelism: int, *args: Any, **kwargs: Any
     ) -> list[ReadTask]:
-        if not self.fragments:
+        # A split read plans even an empty scope, so Lance can refuse it.
+        if not self.fragments and self._split_options is None:
             return []
 
         read_tasks: list[ReadTask] = []
@@ -166,14 +189,22 @@ class LanceDatasource(Datasource):
         # We pass namespace_impl/properties/table_id instead of the provider object
         # because namespace objects are not serializable. Workers will reconstruct
         # the namespace and provider using these serializable parameters.
-        dataset_uri = self.lance_dataset.uri
-        dataset_version = self.lance_dataset.version
-        dataset_storage_options = self._get_storage_options()
-        serialized_manifest = self._get_serialized_manifest()
-        namespace_impl = self._namespace_impl
-        namespace_properties = self._namespace_properties
-        table_id = self._table_id
-        base_store_params = self._base_store_params
+        worker_kwargs: dict[str, Any] = {
+            "uri": self.lance_dataset.uri,
+            "version": self.lance_dataset.version,
+            "storage_options": self._get_storage_options(),
+            "manifest": self._get_serialized_manifest(),
+            "namespace_impl": self._namespace_impl,
+            "namespace_properties": self._namespace_properties,
+            "table_id": self._table_id,
+            "base_store_params": self._base_store_params,
+            "scanner_options": self._scanner_options,
+            "retry_params": self._retry_params,
+            "with_metadata": self._with_metadata,
+        }
+
+        if self._split_options is not None:
+            return self._get_split_read_tasks(self._split_options, worker_kwargs)
 
         for fragments in array_split(self.fragments, parallelism):
             if len(fragments) == 0:
@@ -188,53 +219,70 @@ class LanceDatasource(Datasource):
             num_rows = scanner.count_rows()
 
             fragment_ids = [f.metadata.id for f in fragments]
-            input_files = tuple(
-                data_file.path
-                for fragment in fragments
-                for data_file in fragment.data_files()
-            )
-
-            # Ray 2.48+ no longer has the schema argument...
-            if "schema" in inspect.signature(BlockMetadata.__init__).parameters:
-                # TODO(chengsu): Take column projection into consideration for schema.
-                metadata = BlockMetadata(
-                    num_rows=num_rows,
-                    schema=fragments[0].schema,  # type: ignore[call-arg]
-                    input_files=input_files,
-                    size_bytes=None,
-                    exec_stats=None,
-                )
-            else:
-                metadata = BlockMetadata(
-                    num_rows=num_rows,
-                    input_files=input_files,
-                    size_bytes=None,
-                    exec_stats=None,
-                )
 
             # ``partial`` binds this iteration's fragment ids eagerly, which a
             # closure over the loop variable would not do.
             read_task = ReadTask(
-                partial(
-                    _read_fragments_with_retry,
-                    fragment_ids,
-                    dataset_uri,
-                    dataset_version,
-                    dataset_storage_options,
-                    serialized_manifest,
-                    namespace_impl,
-                    namespace_properties,
-                    table_id,
-                    base_store_params,
-                    self._scanner_options,
-                    self._retry_params,
-                    self._with_metadata,
-                ),
-                metadata,
+                partial(_read_fragments_with_retry, fragment_ids, **worker_kwargs),
+                _block_metadata(fragments, num_rows),
             )
 
             read_tasks.append(read_task)
 
+        return read_tasks
+
+    def _get_split_read_tasks(
+        self, split_options: dict[str, Any], worker_kwargs: dict[str, Any]
+    ) -> list[ReadTask]:
+        """Make one read task per split that ``LanceScanner.plan_splits`` plans.
+
+        The planning scanner gets the options the workers scan with, so Lance
+        plans for the same projection and filter. Lance refusals propagate.
+        """
+        # Workers open the dataset without ``dataset_options``. They get its
+        # default scan options so Lance applies them as on the planning open,
+        # except a default fragment scope under either key: the planner has
+        # applied it, and the planned slices are the workers' whole scope.
+        defaults = self._dataset_options.get("default_scan_options")
+        if defaults is not None:
+            defaults = {
+                k: v
+                for k, v in defaults.items()
+                if k not in ("fragments", "with_fragments")
+            }
+        worker_kwargs = {**worker_kwargs, "default_scan_options": defaults}
+        scan_opts = _scan_options(
+            self.lance_dataset, self._scanner_options, self._with_metadata
+        )
+        if self._fragment_ids:
+            scan_opts["fragments"] = self.fragments
+        # ``Any`` because the locked pylance does not declare ``plan_splits``.
+        planner: Any = self.lance_dataset.scanner(**scan_opts)
+        splits = planner.plan_splits(**split_options)
+
+        fragments_by_id = {f.metadata.id: f for f in self.fragments}
+        read_tasks: list[ReadTask] = []
+        for split in splits:
+            fragment_slices = [
+                (s.fragment_id, s.row_offset, s.row_count) for s in split
+            ]
+            fragments = [
+                fragments_by_id[fragment_id]
+                for fragment_id in dict.fromkeys(s.fragment_id for s in split)
+            ]
+            # A slice counts physical rows, deleted and filtered-out rows
+            # included, so the task's row count is unknown until it runs.
+            read_tasks.append(
+                ReadTask(
+                    partial(
+                        _read_fragments_with_retry,
+                        [],
+                        **worker_kwargs,
+                        fragment_slices=fragment_slices,
+                    ),
+                    _block_metadata(fragments, None),
+                )
+            )
         return read_tasks
 
     def estimate_inmemory_data_size(self) -> Optional[int]:
@@ -252,6 +300,30 @@ class LanceDatasource(Datasource):
         return sum(file_sizes)
 
 
+def _block_metadata(
+    fragments: Sequence[lance.LanceFragment], num_rows: Optional[int]
+) -> BlockMetadata:
+    input_files = tuple(
+        data_file.path for fragment in fragments for data_file in fragment.data_files()
+    )
+    # Ray 2.48+ no longer has the schema argument...
+    if "schema" in inspect.signature(BlockMetadata.__init__).parameters:
+        # TODO(chengsu): Take column projection into consideration for schema.
+        return BlockMetadata(
+            num_rows=num_rows,
+            schema=fragments[0].schema,  # type: ignore[call-arg]
+            input_files=input_files,
+            size_bytes=None,
+            exec_stats=None,
+        )
+    return BlockMetadata(
+        num_rows=num_rows,
+        input_files=input_files,
+        size_bytes=None,
+        exec_stats=None,
+    )
+
+
 def _read_fragments_with_retry(
     fragment_ids: list[int],
     uri: str,
@@ -265,6 +337,8 @@ def _read_fragments_with_retry(
     scanner_options: dict[str, Any],
     retry_params: dict[str, Any],
     with_metadata: bool = False,
+    fragment_slices: Optional[list[tuple[int, int, int]]] = None,
+    default_scan_options: Optional[dict[str, Any]] = None,
 ) -> Iterator[pa.Table]:
     namespace_kwargs = get_namespace_kwargs(
         namespace_impl, namespace_properties, table_id
@@ -282,6 +356,8 @@ def _read_fragments_with_retry(
     }
     if manifest is not None:
         ds_kwargs["serialized_manifest"] = manifest
+    if default_scan_options is not None:
+        ds_kwargs["default_scan_options"] = default_scan_options
     ds_kwargs.update(namespace_kwargs)
     ds_kwargs.update(base_store_params_kwargs)
 
@@ -289,7 +365,12 @@ def _read_fragments_with_retry(
 
     return call_with_retry(
         partial(
-            _read_fragments, fragment_ids, lance_ds, scanner_options, with_metadata
+            _read_fragments,
+            fragment_ids,
+            lance_ds,
+            scanner_options,
+            with_metadata,
+            fragment_slices,
         ),
         **retry_params,
     )
@@ -332,13 +413,45 @@ def _is_blob_field(f: pa.Field[Any]) -> Optional[str]:
     return None
 
 
+def _materialize_iterators(value: Any) -> Any:
+    """Replace iterators, also those nested in dicts, with lists."""
+    if isinstance(value, Iterator):
+        return list(value)
+    if isinstance(value, dict):
+        return {key: _materialize_iterators(item) for key, item in value.items()}
+    return value
+
+
+def _scan_options(
+    lance_ds: lance.LanceDataset,
+    scanner_options: dict[str, Any],
+    with_metadata: bool,
+) -> dict[str, Any]:
+    """Return the scanner options of a read task, without its fragment scope."""
+    scan_opts: dict[str, Any] = dict(scanner_options)
+    # ``fragment_ids`` or the planned splits set the scope, not these options.
+    scan_opts.pop("fragments", None)
+    # ``LanceDataset.schema`` applies a default projection; an explicit one
+    # can still select a blob column it hides.
+    if any(_is_blob_field(field) for field in lance_ds._ds.schema):
+        scan_opts.setdefault("blob_handling", "all_binary")
+    if with_metadata:
+        scan_opts["with_row_address"] = True
+    return scan_opts
+
+
 def _read_fragments(
     fragment_ids: list[int],
     lance_ds: lance.LanceDataset,
     scanner_options: dict[str, Any],
     with_metadata: bool = False,
+    fragment_slices: Optional[list[tuple[int, int, int]]] = None,
 ) -> Iterator[pa.Table]:
     """Read Lance fragments in batches.
+
+    The scan covers the whole fragments in ``fragment_ids``. A split task
+    passes no fragment IDs, and its ``(fragment_id, row_offset, row_count)``
+    ranges of physical rows in ``fragment_slices`` instead.
 
     Lance blob columns are returned as raw bytes by ``blob_handling="all_binary"``
     rather than struct-based descriptors. That keeps the scan's own row ordering,
@@ -347,17 +460,15 @@ def _read_fragments(
     NOTE: Use fragment ids, instead of fragments as parameter, because pickling
     :class:`lance.LanceFragment` is expensive.
     """
-    # Resolve fragments
-    fragments = [lance_ds.get_fragment(id) for id in fragment_ids]
+    scan_opts = _scan_options(lance_ds, scanner_options, with_metadata)
+    if fragment_slices is None:
+        scan_opts["fragments"] = [lance_ds.get_fragment(id) for id in fragment_ids]
+    else:
+        import lance
 
-    # Copy scanner options so we can safely mutate
-    scan_opts: dict[str, Any] = dict(scanner_options)
-    scan_opts["fragments"] = fragments
-    if any(_is_blob_field(field) for field in lance_ds.schema):
-        scan_opts.setdefault("blob_handling", "all_binary")
-
-    if with_metadata:
-        scan_opts["with_row_address"] = True
+        scan_opts["fragment_slices"] = [
+            lance.FragmentSlice(*fragment_slice) for fragment_slice in fragment_slices
+        ]
 
     scanner = lance_ds.scanner(**scan_opts)
 

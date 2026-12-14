@@ -1,19 +1,24 @@
 """Test cases for lance_ray.io module."""
 
 import os
+import re
+import shutil
 import sys
 import tempfile
 import warnings
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, cast
 
 import lance
 import lance_ray as lr
 import pyarrow as pa
 import pytest
 import ray
+from lance_ray.datasource import LanceDatasource
 from ray.data import Dataset
+from ray.data.datasource import ReadTask
 
 import pandas as pd
 from _utils import (
@@ -594,6 +599,461 @@ class TestDatasetOptions:
             },
         )
         assert dataset.count() == 10
+
+
+requires_plan_splits = pytest.mark.skipif(
+    not hasattr(lance.LanceScanner, "plan_splits"),
+    reason="Installed pylance has no LanceScanner.plan_splits",
+)
+
+_SPLIT_LARGE_ROWS = 20_000
+_SPLIT_APPEND_ROWS = 500
+_SPLIT_MAX_ROWS = 6_000
+
+
+def _split_rows(start: int, count: int) -> pa.Table:
+    ids = range(start, start + count)
+    return pa.table(
+        {
+            "id": pa.array(ids, pa.int64()),
+            "score": pa.array([(i * 7919 % 1000) / 1000 for i in ids], pa.float64()),
+            "label": pa.array([f"row-{i}" for i in ids], pa.string()),
+        }
+    )
+
+
+def _write_split_table(uri: str) -> None:
+    """Write one large fragment, four small appends and deleted rows.
+
+    A BTREE index on ``id`` covers the first three fragments only.
+    """
+    lance.write_dataset(_split_rows(0, _SPLIT_LARGE_ROWS), uri)
+    for append in range(4):
+        if append == 2:
+            dataset = lance.dataset(uri)
+            dataset.delete("id % 7 = 0")
+            dataset.create_scalar_index("id", "BTREE")
+        start = _SPLIT_LARGE_ROWS + append * _SPLIT_APPEND_ROWS
+        lance.write_dataset(_split_rows(start, _SPLIT_APPEND_ROWS), uri, mode="append")
+    lance.dataset(uri).delete("id % 11 = 0")
+
+
+def _native_rows(
+    uri: str,
+    version: int,
+    columns: Optional[list[str]] = None,
+    filter: Optional[str] = None,
+    fragment_ids: Optional[list[int]] = None,
+    with_metadata: bool = False,
+) -> list[dict[str, Any]]:
+    dataset = lance.dataset(uri, version=version)
+    fragments = (
+        None
+        if fragment_ids is None
+        else [f for f in dataset.get_fragments() if f.fragment_id in fragment_ids]
+    )
+    rows = (
+        dataset.scanner(
+            columns=columns,
+            filter=filter,
+            fragments=fragments,
+            with_row_id=True,
+            with_row_address=with_metadata,
+        )
+        .to_table()
+        .to_pylist()
+    )
+    if with_metadata:
+        for row in rows:
+            row["_fragid"] = row["_rowaddr"] >> 32
+    return sorted(rows, key=lambda row: row["_rowid"])
+
+
+def _ray_rows(dataset: Dataset) -> list[dict[str, Any]]:
+    tables: list[pa.Table] = ray.get(dataset.to_arrow_refs())
+    rows = [row for table in tables for row in table.to_pylist()]
+    return sorted(rows, key=lambda row: row["_rowid"])
+
+
+def _task_slices(task: ReadTask) -> list[tuple[int, int, int]]:
+    read_fn = cast("partial[Any]", task.read_fn)
+    return cast(list[tuple[int, int, int]], read_fn.keywords["fragment_slices"])
+
+
+def _task_ids(tasks: list[ReadTask]) -> list[int]:
+    """Run read tasks in this process and return the sorted ``id`` values."""
+    ids = [
+        value
+        for task in tasks
+        for block in task()
+        for value in cast(pa.Table, block)["id"].to_pylist()
+    ]
+    return sorted(cast(list[int], ids))
+
+
+@requires_plan_splits
+class TestReadLanceSplits:
+    """``split_options`` plans read tasks with ``LanceScanner.plan_splits``."""
+
+    @pytest.fixture(scope="class")
+    def split_table(self, tmp_path_factory: pytest.TempPathFactory) -> str:
+        uri = str(tmp_path_factory.mktemp("splits") / "split_table.lance")
+        _write_split_table(uri)
+        return uri
+
+    def test_max_rows_caps_physical_rows_per_task(self, split_table: str) -> None:
+        source = LanceDatasource(
+            split_table, split_options={"max_rows": _SPLIT_MAX_ROWS}
+        )
+        tasks = source.get_read_tasks(1)
+        fragments = {
+            f.fragment_id: f for f in lance.dataset(split_table).get_fragments()
+        }
+
+        assert all(
+            sum(row_count for _, _, row_count in _task_slices(task)) <= _SPLIT_MAX_ROWS
+            for task in tasks
+        )
+        assert sum(any(f == 0 for f, _, _ in _task_slices(task)) for task in tasks) > 1
+        for task in tasks:
+            assert task.metadata.num_rows is None
+            assert task.metadata.size_bytes is None
+            named = dict.fromkeys(f for f, _, _ in _task_slices(task))
+            assert task.metadata.input_files == tuple(
+                data_file.path
+                for fragment_id in named
+                for data_file in fragments[fragment_id].data_files()
+            )
+
+    def test_empty_split_options_plans_one_task_per_fragment(
+        self, split_table: str
+    ) -> None:
+        tasks = LanceDatasource(split_table, split_options={}).get_read_tasks(64)
+
+        assert [_task_slices(task) for task in tasks] == [
+            [(fragment.fragment_id, 0, fragment.metadata.physical_rows)]
+            for fragment in lance.dataset(split_table).get_fragments()
+        ]
+
+    @pytest.mark.parametrize(
+        "read_args",
+        [
+            pytest.param({}, id="full"),
+            pytest.param({"filter": "id >= 5000 AND id < 21500"}, id="indexed"),
+            pytest.param({"filter": "score >= 0.5"}, id="unindexed"),
+            pytest.param({"columns": ["score"]}, id="columns"),
+            pytest.param({"fragment_ids": [0, 3]}, id="fragment_ids"),
+            pytest.param({"with_metadata": True}, id="with_metadata"),
+            pytest.param({"filter": "id < 0"}, id="no_match"),
+        ],
+    )
+    def test_split_read_matches_native_scan(
+        self, split_table: str, read_args: dict[str, Any]
+    ) -> None:
+        version = lance.dataset(split_table).version
+        dataset = lr.read_lance(
+            split_table,
+            dataset_options={"version": version},
+            scanner_options={"with_row_id": True},
+            split_options={"max_rows": _SPLIT_MAX_ROWS},
+            **read_args,
+        )
+
+        assert _ray_rows(dataset) == _native_rows(split_table, version, **read_args)
+
+    def test_append_after_read_lance_does_not_change_result(
+        self, split_table: str, tmp_path: Path
+    ) -> None:
+        uri = str(tmp_path / "appended.lance")
+        shutil.copytree(split_table, uri)
+        version = lance.dataset(uri).version
+        dataset = lr.read_lance(
+            uri,
+            scanner_options={"with_row_id": True},
+            split_options={"max_rows": _SPLIT_MAX_ROWS},
+        )
+        lance.write_dataset(_split_rows(10**6, _SPLIT_MAX_ROWS * 2), uri, mode="append")
+        assert lance.dataset(uri).version == version + 1
+
+        assert _ray_rows(dataset) == _native_rows(uri, version)
+
+    @pytest.mark.parametrize(
+        ("empty", "read_args"),
+        [
+            pytest.param(False, {"scanner_options": {"limit": 10}}, id="limit"),
+            pytest.param(
+                True, {"scanner_options": {"limit": 10}}, id="limit_empty_table"
+            ),
+            pytest.param(
+                False,
+                {"dataset_options": {"default_scan_options": {"limit": {"n": 10}}}},
+                id="default_limit",
+            ),
+        ],
+    )
+    def test_lance_refusal_propagates(
+        self, split_table: str, tmp_path: Path, empty: bool, read_args: dict[str, Any]
+    ) -> None:
+        uri = split_table
+        if empty:
+            uri = str(tmp_path / "empty.lance")
+            lance.write_dataset(pa.table({"id": pa.array([], pa.int64())}), uri)
+            assert not lance.dataset(uri).get_fragments()
+
+        with pytest.raises(NotImplementedError, match="sets limit"):
+            lr.read_lance(uri, split_options={"max_rows": _SPLIT_MAX_ROWS}, **read_args)
+
+    def test_fragment_ids_override_scanner_option_fragments(
+        self, tmp_path: Path
+    ) -> None:
+        uri = str(tmp_path / "scoped.lance")
+        ids = pa.array(range(8), pa.int64())
+        dataset = lance.write_dataset(pa.table({"id": ids}), uri, max_rows_per_file=4)
+        first, second = dataset.get_fragments()
+        source = LanceDatasource(
+            uri,
+            fragment_ids=[second.fragment_id],
+            scanner_options={"fragments": [first]},
+            split_options={"max_rows": 2},
+        )
+
+        assert _task_ids(source.get_read_tasks(1)) == [4, 5, 6, 7]
+
+    @pytest.mark.parametrize(
+        ("default_filter", "scanner_options", "planned", "expected"),
+        [
+            pytest.param("_rowaddr = 0", {}, {0}, [0], id="pruning_default"),
+            pytest.param(
+                "id % 2 = 0", {"filter": None}, {0, 1}, [0, 2, 4, 6], id="filter_none"
+            ),
+        ],
+    )
+    def test_default_scan_options_apply_to_planner_and_workers(
+        self,
+        tmp_path: Path,
+        default_filter: str,
+        scanner_options: dict[str, Any],
+        planned: set[int],
+        expected: list[int],
+    ) -> None:
+        uri = str(tmp_path / "defaults.lance")
+        ids = pa.array(range(8), pa.int64())
+        lance.write_dataset(pa.table({"id": ids}), uri, max_rows_per_file=4)
+        defaults = {"filter": default_filter}
+        tasks = LanceDatasource(
+            uri,
+            dataset_options={"default_scan_options": defaults},
+            scanner_options=scanner_options,
+            split_options={"max_rows": 2},
+        ).get_read_tasks(1)
+
+        assert {f for task in tasks for f, _, _ in _task_slices(task)} == planned
+        native = lance.dataset(uri, default_scan_options=defaults)
+        native_ids = native.scanner(**scanner_options).to_table()["id"].to_pylist()
+        assert _task_ids(tasks) == native_ids == expected
+
+    @pytest.mark.parametrize("scope_key", ["fragments", "with_fragments"])
+    @pytest.mark.parametrize("as_iterator", [False, True], ids=["list", "iterator"])
+    def test_planned_slices_override_default_fragment_scope(
+        self, tmp_path: Path, as_iterator: bool, scope_key: str
+    ) -> None:
+        uri = str(tmp_path / "default_scope.lance")
+        ids = pa.array(range(8), pa.int64())
+        dataset = lance.write_dataset(pa.table({"id": ids}), uri, max_rows_per_file=4)
+        first, second = dataset.get_fragments()
+        if as_iterator:
+            # The default scope plans the second fragment only.
+            read_args: dict[str, Any] = {
+                "dataset_options": {
+                    "default_scan_options": {scope_key: (f for f in [second])}
+                }
+            }
+        else:
+            # Explicit fragment IDs override a conflicting default scope.
+            read_args = {
+                "dataset_options": {"default_scan_options": {scope_key: [first]}},
+                "fragment_ids": [second.fragment_id],
+            }
+        tasks = LanceDatasource(
+            uri, split_options={"max_rows": 2}, **read_args
+        ).get_read_tasks(1)
+
+        for task in tasks:
+            ray.cloudpickle.dumps(task)
+        assert _task_ids(tasks) == [4, 5, 6, 7]
+
+    @pytest.mark.parametrize(
+        "via, ignored",
+        [
+            pytest.param(
+                "default_scan_options",
+                lambda: (n for n in ["id_idx"]),
+                id="default_generator",
+            ),
+            pytest.param(
+                "default_scan_options",
+                lambda: {"index_names": (n for n in ["id_idx"])},
+                id="default_nested_generator",
+            ),
+            pytest.param(
+                "default_scan_options",
+                lambda: {"index_names": iter(["id_idx"])},
+                id="default_nested_iter",
+            ),
+            pytest.param(
+                "scanner_options",
+                lambda: (n for n in ["id_idx"]),
+                id="scanner_generator",
+            ),
+            pytest.param(
+                "scanner_options", lambda: iter(["id_idx"]), id="scanner_iter"
+            ),
+        ],
+    )
+    def test_iterator_scan_options_survive_task_pickling(
+        self, tmp_path: Path, via: str, ignored: Any
+    ) -> None:
+        uri = str(tmp_path / "iterator_options.lance")
+        lance.write_dataset(pa.table({"id": pa.array(range(4), pa.int64())}), uri)
+        lance.dataset(uri).create_scalar_index("id", "BTREE", name="id_idx")
+        appended = pa.table({"id": pa.array(range(4, 8), pa.int64())})
+        lance.write_dataset(appended, uri, mode="append")
+
+        # With fast_search, a scan that used the index would skip the append.
+        def options() -> dict[str, Any]:
+            return {"ignored_scalar_indices": ignored(), "fast_search": True}
+
+        if via == "scanner_options":
+            native = lance.dataset(uri).scanner(filter="id >= 1", **options())
+            source_kwargs: dict[str, Any] = {"scanner_options": options()}
+        else:
+            native = lance.dataset(uri, default_scan_options=options()).scanner(
+                filter="id >= 1"
+            )
+            source_kwargs = {"dataset_options": {"default_scan_options": options()}}
+        expected = cast(list[int], native.to_table()["id"].to_pylist())
+        tasks = LanceDatasource(
+            uri, filter="id >= 1", split_options={"max_rows": 2}, **source_kwargs
+        ).get_read_tasks(1)
+
+        restored = [ray.cloudpickle.loads(ray.cloudpickle.dumps(t)) for t in tasks]
+        assert _task_ids(restored) == sorted(expected) == list(range(1, 8))
+
+    def test_explicit_blob_projection_overrides_default_projection(
+        self, tmp_path: Path
+    ) -> None:
+        uri = str(tmp_path / "default_projection_blob.lance")
+        payloads = [b"a", None, b"", b"d"]
+        schema = pa.schema([pa.field("id", pa.int64()), blob_field("blob")])
+        table = pa.table(
+            {"id": pa.array(range(4), pa.int64()), "blob": blob_array(payloads)},
+            schema=schema,
+        )
+        lance.write_dataset(table, uri, data_storage_version="2.2")
+        tasks = LanceDatasource(
+            uri,
+            columns=["blob"],
+            dataset_options={"default_scan_options": {"columns": ["id"]}},
+            split_options={"max_rows": 2},
+        ).get_read_tasks(1)
+
+        blobs = [
+            value
+            for task in tasks
+            for block in task()
+            for value in cast(pa.Table, block)["blob"].to_pylist()
+        ]
+        assert blobs == payloads
+
+
+@pytest.mark.parametrize(
+    "split_options",
+    [
+        pytest.param(None, id="whole_fragments"),
+        pytest.param({"max_rows": 2}, id="split", marks=requires_plan_splits),
+    ],
+)
+def test_empty_fragment_ids_read_like_omitted(
+    tmp_path: Path, split_options: Optional[dict[str, Any]]
+) -> None:
+    uri = str(tmp_path / "empty_fragment_ids.lance")
+    ids = pa.array(range(8), pa.int64())
+    lance.write_dataset(pa.table({"id": ids}), uri, max_rows_per_file=4)
+
+    omitted = LanceDatasource(uri, split_options=split_options).get_read_tasks(2)
+    empty = LanceDatasource(
+        uri, fragment_ids=[], split_options=split_options
+    ).get_read_tasks(2)
+
+    assert [task.metadata.input_files for task in empty] == [
+        task.metadata.input_files for task in omitted
+    ]
+    assert _task_ids(empty) == _task_ids(omitted) == list(range(8))
+
+
+def test_split_options_require_plan_splits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(lance.LanceScanner, "plan_splits", raising=False)
+
+    with pytest.raises(
+        NotImplementedError,
+        match=rf"LanceScanner\.plan_splits.*pylance {re.escape(lance.__version__)}",
+    ):
+        lr.read_lance(str(tmp_path / "unused.lance"), split_options={"max_rows": 10})
+
+
+@pytest.mark.parametrize(
+    "ship_manifest", [True, False], ids=["planned_manifest", "no_manifest"]
+)
+@pytest.mark.parametrize(
+    "split_options",
+    [
+        pytest.param(None, id="whole_fragments"),
+        pytest.param({"max_rows": 60}, id="split", marks=requires_plan_splits),
+    ],
+)
+def test_read_task_after_table_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    split_options: Optional[dict[str, Any]],
+    ship_manifest: bool,
+) -> None:
+    """Record what a planned task reads once its table has been replaced.
+
+    The replacement has the same path, commit count and fragment sizes, so a
+    raw Lance open at the planned version reads the new table without error.
+    A worker that opens the planned manifest looks for the old data files; a
+    worker without it reads the new table's rows. This records the current
+    behavior: lance-ray does not check table identity on the worker.
+    """
+    monkeypatch.setattr(LanceDatasource, "READ_FRAGMENTS_MAX_ATTEMPTS", 1)
+    if not ship_manifest:
+        monkeypatch.setattr(
+            LanceDatasource, "_get_serialized_manifest", lambda self: None
+        )
+    uri = str(tmp_path / "replaced.lance")
+
+    def write_table(first_id: int) -> None:
+        ids = pa.array(range(first_id, first_id + 250), pa.int64())
+        lance.write_dataset(pa.table({"id": ids[:200]}), uri, max_rows_per_file=100)
+        lance.write_dataset(pa.table({"id": ids[200:]}), uri, mode="append")
+
+    write_table(0)
+    version = lance.dataset(uri).version
+    tasks = LanceDatasource(uri, split_options=split_options).get_read_tasks(1)
+    assert (len(tasks) > 1) is (split_options is not None)
+
+    shutil.rmtree(uri)
+    write_table(1000)
+    assert lance.dataset(uri).version == version
+
+    if ship_manifest:
+        with pytest.raises(pa.ArrowInvalid, match=r"LanceError\(IO\).*Not found"):
+            for task in tasks:
+                list(task())
+    else:
+        assert _task_ids(tasks) == list(range(1000, 1250))
 
 
 try:
